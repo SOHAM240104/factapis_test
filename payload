@@ -1,0 +1,36 @@
+NewsAPI v2 — JSON fields you can receive
+========================================
+
+Success wrapper (everything, top-headlines):
+  status          string   "ok" or "error"
+  totalResults    int      total matches (not all returned in one page)
+  articles        array    list of article objects
+
+Success wrapper (top-headlines/sources):
+  status          string
+  sources         array    list of source objects (no totalResults)
+
+Article object (each item in articles):
+  source          object   { "id": string|null, "name": string }
+  author          string|null
+  title           string
+  description     string|null
+  url             string
+  urlToImage      string|null
+  publishedAt     string   ISO 8601 UTC
+  content         string|null   often truncated (see plan/docs)
+
+Source object (each item in sources):
+  id              string
+  name            string
+  description     string
+  url             string   homepage
+  category        string
+  language        string
+  country         string
+
+Error wrapper (any endpoint when status is "error"):
+  status          string   "error"
+  code            string   e.g. apiKeyInvalid, rateLimited
+  message         string
+"""

@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fact check</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 12px; line-height: 1.4; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    #q { flex: 1; min-width: 200px; padding: 8px; box-sizing: border-box; }
+    input[type="file"] { max-width: 100%; }
+    .row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      align-items: start;
+    }
+    .panel {
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      padding: 10px;
+      background: #fff;
+      min-height: 120px;
+      font-size: 13px;
+    }
+    .panel h3 { margin: 0 0 8px; font-size: 14px; }
+    .panel h4 { margin: 12px 0 6px; font-size: 12px; color: #333; text-transform: uppercase; letter-spacing: 0.03em; }
+    dl { margin: 0; }
+    dt { font-weight: 600; color: #555; margin-top: 6px; }
+    dd { margin: 2px 0 0 0; word-break: break-word; }
+    .rating { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #eee; font-weight: 600; }
+    .errs { color: #a40000; margin: 0; padding-left: 1.1rem; }
+    .muted { color: #666; font-size: 12px; margin: 0 0 8px; }
+    ol.compact { margin: 0; padding-left: 1.2rem; }
+    ol.compact li { margin: 4px 0; }
+    details { margin-top: 10px; border-top: 1px solid #eee; padding-top: 8px; }
+    summary { cursor: pointer; font-weight: 600; color: #333; }
+    pre.raw {
+      margin: 8px 0 0;
+      padding: 8px;
+      background: #f4f4f4;
+      border-radius: 6px;
+      overflow: auto;
+      max-height: 240px;
+      font-size: 11px;
+    }
+    .section-label { margin: 14px 0 6px; font-size: 13px; color: #333; }
+    @media (max-width: 1100px) {
+      .row { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 640px) {
+      .row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <p class="muted">
+    <strong>Text query path:</strong> Google Fact Check (claims API), SerpApi <strong>Google web</strong>, SerpApi <strong>Google News</strong>, NewsAPI — same keywords (typed or from OCR).
+    <strong>Image path:</strong> public <strong>image URL</strong> → SerpApi <strong>Google Lens</strong> + <strong>Google reverse image</strong>. Press <strong>Enter</strong> to run.
+  </p>
+  <div class="toolbar">
+    <input id="q" type="text" placeholder="optional text (overrides OCR)" autocomplete="off" />
+    <input id="img" type="file" accept="image/*" title="image → OCR + Lens + reverse image" />
+  </div>
+
+  <div class="section-label">Text-backed sources (query or OCR from image)</div>
+  <div class="row">
+    <div class="panel" id="out-google"></div>
+    <div class="panel" id="out-serp"></div>
+    <div class="panel" id="out-serp-gnews"></div>
+    <div class="panel" id="out-news"></div>
+  </div>
+
+  <div class="section-label">Image-backed sources (SerpApi; needs public URL)</div>
+  <div class="row" style="grid-template-columns:1fr 1fr">
+    <div class="panel" id="out-lens"></div>
+    <div class="panel" id="out-reverse"></div>
+  </div>
+
+  <script>
+    const API = {
+      google: '/api/google',
+      serp: '/api/serp',
+      serpGNews: '/api/serp-google-news',
+      serpLens: '/api/serp-lens',
+      serpReverse: '/api/serp-reverse-image',
+      news: '/api/news',
+      hostImage: '/api/host-image',
+      ocr: '/api/ocr',
+    };
+
+    async function fetchJson(url, init) {
+      const r = await fetch(url, init);
+      const text = await r.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (_) { data = { _raw: text }; }
+      return { ok: r.ok, status: r.status, data };
+    }
+
+    function emptyGoogleClaims(data) {
+      return !data || !Array.isArray(data.claims) || data.claims.length === 0;
+    }
+
+    function normalizeGoogle(data, fallbackQuery) {
+      const c = data.claims[0];
+      const rev = (c.claimReview && c.claimReview[0]) || {};
+      return {
+        source: 'Google Fact Check',
+        claim: c.text || fallbackQuery,
+        rating: rev.textualRating || 'Unverified',
+        link: rev.url || '',
+      };
+    }
+
+    function emptySerpOrganic(data) {
+      const org = data && data.organic_results;
+      return !Array.isArray(org) || org.length === 0;
+    }
+
+    function normalizeSerpGoogleSearch(data, q) {
+      const hit = (data.organic_results || [])[0] || {};
+      return {
+        source: 'SerpApi',
+        claim: hit.title || q,
+        rating: 'Unverified',
+        link: hit.link || '',
+      };
+    }
+
+    function normalizeSerpLens(data, q) {
+      const vm = (data.visual_matches || [])[0] || {};
+      return {
+        source: 'SerpApi (Google Lens)',
+        claim: vm.title || q,
+        rating: 'Unverified',
+        link: vm.link || '',
+      };
+    }
+
+    function emptySerpNews(data) {
+      const nr = data && data.news_results;
+      if (Array.isArray(nr) && nr.length > 0) return false;
+      return emptySerpOrganic(data);
+    }
+
+    function normalizeSerpGoogleNews(data, q) {
+      const nr = (data && data.news_results) || [];
+      const hit = nr[0] || ((data && data.organic_results) || [])[0] || {};
+      return {
+        source: 'SerpApi (Google News)',
+        claim: hit.title || q,
+        rating: 'Unverified',
+        link: hit.link || (hit.source && hit.source.link) || '',
+      };
+    }
+
+    function emptySerpReverse(data) {
+      const ir = (data && data.image_results) || [];
+      const il = (data && data.inline_images) || [];
+      return ir.length === 0 && il.length === 0;
+    }
+
+    function normalizeSerpReverse(data, q) {
+      const ir = (data && data.image_results) || (data && data.inline_images) || [];
+      const hit = ir[0] || {};
+      return {
+        source: 'SerpApi (Google reverse image)',
+        claim: hit.title || hit.source || hit.snippet || q,
+        rating: 'Unverified',
+        link: hit.link || hit.redirect_link || '',
+      };
+    }
+
+    function emptyNewsArticles(data) {
+      return !data || !Array.isArray(data.articles) || data.articles.length === 0;
+    }
+
+    function normalizeNews(data, q) {
+      const a = (data.articles || [])[0] || {};
+      return {
+        source: 'NewsAPI',
+        claim: a.title || a.description || q,
+        rating: 'Unverified',
+        link: a.url || '',
+      };
+    }
+
+    async function uploadImage(file) {
+      const fd = new FormData();
+      fd.append('image', file, file.name);
+      const r = await fetch(API.hostImage, { method: 'POST', body: fd });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'upload failed');
+      return { url: data.url, host: data.host || 'unknown' };
+    }
+
+    async function ocrImage(file) {
+      const fd = new FormData();
+      fd.append('image', file, file.name);
+      const r = await fetch(API.ocr, { method: 'POST', body: fd });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'OCR failed');
+      return {
+        text: data.text || '',
+        query: (data.query || '').trim(),
+      };
+    }
+
+    async function fetchGoogleFactCheck(q) {
+      const errors = [];
+      if (!q) {
+        errors.push('No text query — add text above or upload an image for OCR (Fact Check Tools API is text-only).');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.google + '?q=' + encodeURIComponent(q);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (emptyGoogleClaims(data)) {
+          errors.push('empty claims array');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeGoogle(data, q), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    async function fetchSerpFactCheck(q) {
+      const errors = [];
+      if (!q) {
+        errors.push('No text query — OCR from image fills this for Serp Google web search (+ “fact check”).');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.serp + '?q=' + encodeURIComponent(q);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (data && data.error) {
+          errors.push(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+          return { normalized: null, errors, raw: data };
+        }
+        if (emptySerpOrganic(data)) {
+          errors.push('empty organic_results');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeSerpGoogleSearch(data, q + ' fact check '), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    async function fetchSerpLens(imageUrl) {
+      const errors = [];
+      if (!imageUrl) {
+        errors.push('No image — upload a file (image-only pipeline).');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.serpLens + '?url=' + encodeURIComponent(imageUrl);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (data && data.error) {
+          errors.push(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+          return { normalized: null, errors, raw: data };
+        }
+        const v = (data && data.visual_matches) || [];
+        if (!Array.isArray(v) || v.length === 0) {
+          errors.push('no visual_matches');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeSerpLens(data, imageUrl), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    async function fetchSerpReverseImage(imageUrl) {
+      const errors = [];
+      if (!imageUrl) {
+        errors.push('No image — upload a file (reverse image is URL-based).');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.serpReverse + '?url=' + encodeURIComponent(imageUrl);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (data && data.error) {
+          errors.push(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+          return { normalized: null, errors, raw: data };
+        }
+        if (emptySerpReverse(data)) {
+          errors.push('no image_results (try another host image or image format)');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeSerpReverse(data, imageUrl), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    async function fetchSerpGoogleNews(q) {
+      const errors = [];
+      if (!q) {
+        errors.push('No text query — use typed text or image OCR for Google News search.');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.serpGNews + '?q=' + encodeURIComponent(q);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (data && data.error) {
+          errors.push(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+          return { normalized: null, errors, raw: data };
+        }
+        if (emptySerpNews(data)) {
+          errors.push('empty news_results');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeSerpGoogleNews(data, q), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    async function fetchNewsEverything(q) {
+      const errors = [];
+      if (!q) {
+        errors.push('No text query — NewsAPI needs keywords; upload an image for OCR or type a query.');
+        return { normalized: null, errors, raw: null };
+      }
+      try {
+        const url = API.news + '?q=' + encodeURIComponent(q);
+        const { ok, status, data } = await fetchJson(url);
+        if (!ok || status >= 400) {
+          errors.push('HTTP ' + status);
+          return { normalized: null, errors, raw: data };
+        }
+        if (data && data.status === 'error') {
+          errors.push(data.message || 'API error');
+          return { normalized: null, errors, raw: data };
+        }
+        if (emptyNewsArticles(data)) {
+          errors.push('empty articles');
+          return { normalized: null, errors, raw: data };
+        }
+        return { normalized: normalizeNews(data, q), errors, raw: data };
+      } catch (e) {
+        errors.push(e && e.message ? e.message : String(e));
+        return { normalized: null, errors, raw: { _error: String(e) } };
+      }
+    }
+
+    function collectImageUrls(obj, out, limit) {
+      if (out.length >= limit || obj == null) return;
+      if (typeof obj === 'string') {
+        if (/^https?:\/\//i.test(obj) && /\.(png|jpe?g|webp|gif)(\?|$)/i.test(obj)) out.push(obj);
+        return;
+      }
+      if (typeof obj !== 'object') return;
+      if (Array.isArray(obj)) {
+        obj.forEach((x) => collectImageUrls(x, out, limit));
+        return;
+      }
+      for (const k of Object.keys(obj)) {
+        const lk = k.toLowerCase();
+        const v = obj[k];
+        if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+          if (
+            (lk.includes('image') || lk.includes('thumbnail') || lk.includes('icon') || lk.includes('logo')) &&
+            /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(v)
+          ) {
+            out.push(v);
+          }
+        }
+        collectImageUrls(v, out, limit);
+      }
+    }
+
+    function addGoogleFactExtras(panel, raw) {
+      if (!raw || !Array.isArray(raw.claims) || raw.claims.length === 0) return;
+      const c = raw.claims[0];
+      const sec = document.createElement('section');
+      const h4 = document.createElement('h4');
+      h4.textContent = 'Claim detail & images (from API)';
+      sec.appendChild(h4);
+      if (c.claimant) {
+        const p = document.createElement('p');
+        const s = document.createElement('strong');
+        s.textContent = 'Claimant: ';
+        p.appendChild(s);
+        p.appendChild(document.createTextNode(String(c.claimant)));
+        sec.appendChild(p);
+      }
+      if (c.claimDate) {
+        const p = document.createElement('p');
+        const s = document.createElement('strong');
+        s.textContent = 'Claim date: ';
+        p.appendChild(s);
+        p.appendChild(document.createTextNode(String(c.claimDate)));
+        sec.appendChild(p);
+      }
+      const seen = new Set();
+      const urls = [];
+      collectImageUrls(raw.claims.slice(0, 4), urls, 20);
+      urls.forEach((u) => {
+        if (seen.has(u) || seen.size >= 6) return;
+        seen.add(u);
+        const fig = document.createElement('figure');
+        fig.style.margin = '8px 0';
+        const img = document.createElement('img');
+        img.src = u;
+        img.alt = 'Claim / review image from Google Fact Check payload';
+        img.style.maxWidth = '100%';
+        img.style.borderRadius = '6px';
+        img.referrerPolicy = 'no-referrer';
+        fig.appendChild(img);
+        const cap = document.createElement('figcaption');
+        cap.className = 'muted';
+        cap.style.fontSize = '11px';
+        cap.style.wordBreak = 'break-all';
+        cap.textContent = u;
+        fig.appendChild(cap);
+        sec.appendChild(fig);
+      });
+      if (sec.children.length > 1) panel.appendChild(sec);
+    }
+
+    function addDl(panel, n) {
+      if (!n) return;
+      const dl = document.createElement('dl');
+      const add = (dt, dd) => {
+        const t = document.createElement('dt');
+        t.textContent = dt;
+        const d = document.createElement('dd');
+        if (dt === 'Rating') {
+          const span = document.createElement('span');
+          span.className = 'rating';
+          span.textContent = dd || '—';
+          d.appendChild(span);
+        } else if (dt === 'Link' && dd && /^https?:\/\//i.test(dd)) {
+          const a = document.createElement('a');
+          a.href = dd;
+          a.target = '_blank';
+          a.rel = 'noopener';
+          a.textContent = dd;
+          d.appendChild(a);
+        } else {
+          d.textContent = dd || '—';
+        }
+        dl.appendChild(t);
+        dl.appendChild(d);
+      };
+      add('Claim', n.claim);
+      add('Rating', n.rating);
+      add('Link', n.link);
+      panel.appendChild(dl);
+    }
+
+    function addHighlights(panel, kind, raw) {
+      if (!raw || typeof raw !== 'object') return;
+      const sec = document.createElement('section');
+      const h4 = document.createElement('h4');
+      h4.textContent = 'More from payload';
+      sec.appendChild(h4);
+
+      if (kind === 'google' && Array.isArray(raw.claims)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.claims.slice(0, 5).forEach((c) => {
+          const li = document.createElement('li');
+          const reviews = (c.claimReview || []).map((r) => r.textualRating).filter(Boolean);
+          li.textContent = (c.text || '').slice(0, 200) + ((c.text || '').length > 200 ? '…' : '');
+          if (reviews.length) {
+            li.appendChild(document.createTextNode(' [' + reviews.join(', ') + ']'));
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else if (kind === 'serp' && Array.isArray(raw.organic_results)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.organic_results.slice(0, 8).forEach((o) => {
+          const li = document.createElement('li');
+          if (o.link && /^https?:\/\//i.test(o.link)) {
+            const a = document.createElement('a');
+            a.href = o.link;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = o.title || o.link;
+            li.appendChild(a);
+          } else {
+            li.textContent = o.title || '';
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else if (kind === 'lens' && Array.isArray(raw.visual_matches)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.visual_matches.slice(0, 8).forEach((o) => {
+          const li = document.createElement('li');
+          if (o.link && /^https?:\/\//i.test(o.link)) {
+            const a = document.createElement('a');
+            a.href = o.link;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = o.title || o.link;
+            li.appendChild(a);
+          } else {
+            li.textContent = o.title || '';
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else if (kind === 'news' && Array.isArray(raw.articles)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.articles.slice(0, 8).forEach((a) => {
+          const li = document.createElement('li');
+          const t = document.createElement('strong');
+          t.textContent = a.title || '';
+          li.appendChild(t);
+          if (a.source && a.source.name) {
+            li.appendChild(document.createTextNode(' — ' + a.source.name));
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else if (kind === 'gnews' && Array.isArray(raw.news_results)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.news_results.slice(0, 10).forEach((o) => {
+          const li = document.createElement('li');
+          if (o.link && /^https?:\/\//i.test(o.link)) {
+            const a = document.createElement('a');
+            a.href = o.link;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = o.title || o.link;
+            li.appendChild(a);
+          } else {
+            li.textContent = o.title || '';
+          }
+          if (o.source && o.source.name) {
+            li.appendChild(document.createTextNode(' — ' + o.source.name));
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else if (kind === 'reverse' && Array.isArray(raw.image_results)) {
+        const ol = document.createElement('ol');
+        ol.className = 'compact';
+        raw.image_results.slice(0, 10).forEach((o) => {
+          const li = document.createElement('li');
+          if (o.link && /^https?:\/\//i.test(o.link)) {
+            const a = document.createElement('a');
+            a.href = o.link;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = o.title || o.source || o.link;
+            li.appendChild(a);
+          } else {
+            li.textContent = o.title || o.source || '';
+          }
+          ol.appendChild(li);
+        });
+        sec.appendChild(ol);
+      } else {
+        return;
+      }
+      panel.appendChild(sec);
+    }
+
+    function paintPanel(el, title, block, kind, metaLine) {
+      el.textContent = '';
+      const h = document.createElement('h3');
+      h.textContent = title;
+      el.appendChild(h);
+      if (metaLine) {
+        const p = document.createElement('p');
+        p.className = 'muted';
+        p.textContent = metaLine;
+        el.appendChild(p);
+      }
+      if (block.normalized) addDl(el, block.normalized);
+      if (kind === 'google') addGoogleFactExtras(el, block.raw);
+      if (block.errors && block.errors.length) {
+        const h4 = document.createElement('h4');
+        h4.textContent = 'Errors / notes';
+        el.appendChild(h4);
+        const ul = document.createElement('ul');
+        ul.className = 'errs';
+        block.errors.forEach((e) => {
+          const li = document.createElement('li');
+          li.textContent = e;
+          ul.appendChild(li);
+        });
+        el.appendChild(ul);
+      }
+      addHighlights(el, kind, block.raw);
+      const det = document.createElement('details');
+      const sum = document.createElement('summary');
+      sum.textContent = 'Raw JSON';
+      det.appendChild(sum);
+      const pre = document.createElement('pre');
+      pre.className = 'raw';
+      pre.textContent = JSON.stringify(block.raw, null, 2);
+      det.appendChild(pre);
+      el.appendChild(det);
+    }
+
+    const qEl = document.getElementById('q');
+    const imgEl = document.getElementById('img');
+    const outLens = document.getElementById('out-lens');
+    const outReverse = document.getElementById('out-reverse');
+    const outG = document.getElementById('out-google');
+    const outS = document.getElementById('out-serp');
+    const outGn = document.getElementById('out-serp-gnews');
+    const outN = document.getElementById('out-news');
+
+    async function run() {
+      const typed = qEl.value.trim();
+      const file = imgEl.files && imgEl.files[0];
+      let hostedUrl = null;
+      let uploadHostLabel = null;
+      let ocrQuery = '';
+      let ocrSnippet = '';
+      let uploadErr = null;
+      let lensBlock = {
+        normalized: null,
+        errors: ['Upload an image to run Lens + reverse image (SerpApi).'],
+        raw: null,
+      };
+      let reverseBlock = {
+        normalized: null,
+        errors: ['Upload an image for Google reverse image.'],
+        raw: null,
+      };
+
+      if (file) {
+        outLens.textContent = 'Image → public URL + OCR…';
+        outReverse.textContent = '…';
+        const upRes = await Promise.allSettled([uploadImage(file), ocrImage(file)]);
+        if (upRes[0].status === 'fulfilled') {
+          hostedUrl = upRes[0].value.url;
+          uploadHostLabel = upRes[0].value.host;
+        } else {
+          uploadErr = String(
+            upRes[0].reason && upRes[0].reason.message ? upRes[0].reason.message : upRes[0].reason
+          );
+          lensBlock = { normalized: null, errors: ['image2url: ' + uploadErr], raw: null };
+          reverseBlock = { normalized: null, errors: ['image2url: ' + uploadErr], raw: null };
+        }
+        if (upRes[1].status === 'fulfilled') {
+          ocrQuery = upRes[1].value.query || '';
+          ocrSnippet = (upRes[1].value.text || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+        } else {
+          ocrSnippet = 'OCR failed: ' + String(upRes[1].reason && upRes[1].reason.message ? upRes[1].reason.message : upRes[1].reason);
+        }
+      }
+
+      const effectiveQuery = typed || ocrQuery;
+
+      outG.textContent = outS.textContent = outGn.textContent = outN.textContent = 'Loading…';
+
+      const [g, s, gn, n] = await Promise.all([
+        fetchGoogleFactCheck(effectiveQuery),
+        fetchSerpFactCheck(effectiveQuery),
+        fetchSerpGoogleNews(effectiveQuery),
+        fetchNewsEverything(effectiveQuery),
+      ]);
+
+      if (hostedUrl) {
+        const [l, r] = await Promise.all([fetchSerpLens(hostedUrl), fetchSerpReverseImage(hostedUrl)]);
+        lensBlock = l;
+        reverseBlock = r;
+      }
+
+      const lensParts = [];
+      if (uploadHostLabel) lensParts.push('Hosted via: ' + uploadHostLabel);
+      if (hostedUrl) lensParts.push(hostedUrl);
+      const lensMeta = lensParts.length ? lensParts.join(' · ') : null;
+      const revMeta = lensMeta;
+
+      const gMeta = !typed && ocrQuery
+        ? 'Claim search query from OCR (Claims API is text-only). Images below = URLs found in the claim/review payload.'
+        : typed
+          ? 'Query from text field.'
+          : ocrSnippet && !ocrQuery
+            ? ocrSnippet
+            : null;
+
+      const sMeta =
+        !typed && ocrQuery
+          ? 'Serp Google web: OCR query + “fact check”.'
+          : typed
+            ? 'Serp web: typed query + “fact check”.'
+            : null;
+
+      const gnMeta =
+        !typed && ocrQuery
+          ? 'Serp Google News: OCR query + “fact check”.'
+          : typed
+            ? 'Serp Google News: typed query + “fact check”.'
+            : null;
+
+      const nMeta = !typed && ocrQuery ? 'NewsAPI: OCR query.' : typed ? 'NewsAPI: typed query.' : null;
+
+      paintPanel(outG, 'Google Fact Check (claims · text query)', g, 'google', gMeta);
+      paintPanel(outS, 'SerpApi · Google web', s, 'serp', sMeta);
+      paintPanel(outGn, 'SerpApi · Google News', gn, 'gnews', gnMeta);
+      paintPanel(outN, 'NewsAPI', n, 'news', nMeta);
+      paintPanel(outLens, 'SerpApi · Google Lens', lensBlock, 'lens', lensMeta);
+      paintPanel(outReverse, 'SerpApi · Google reverse image', reverseBlock, 'reverse', revMeta);
+    }
+
+    qEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        run();
+      }
+    });
+  </script>
+</body>
+</html>
